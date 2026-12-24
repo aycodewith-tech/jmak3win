@@ -207,7 +207,22 @@ def contract_text() -> str:
         "\n"
         "candles : list of dicts, OLDEST FIRST — the newest candle is candles[-1].\n"
         "          keys: \"time\" (text), \"open\", \"high\", \"low\", \"close\", \"volume\" (numbers)\n"
+        "          That is the CHART timeframe.\n"
+        "\n"
+        "REQUIRED_TIMEFRAMES = (\"D1\", \"H4\", \"H1\", \"M2\")   # module level, optional\n"
+        "          Declare every timeframe your strategy's steps are written for\n"
+        "          (anything other than the chart timeframe).  JMAK reads this\n"
+        "          tuple and fetches those frames from MetaTrader before it calls\n"
+        "          scan().  At most 8 codes.  A frame MetaTrader cannot supply is\n"
+        "          left out of ctx[\"frames\"] — aggregate from what you did get.\n"
+        "                  M15 chart + D1/H4/H1/M2 declared is the normal case.\n"
+        "\n"
         "ctx     : {\"symbol\": \"EURUSD\", \"timeframe\": \"M15\",\n"
+        "           \"frames\": {\"M15\": [...], \"D1\": [...], \"H4\": [...],\n"
+        "                      \"H1\": [...], \"M2\": [...]},\n"
+        "                     # candles per timeframe, OLDEST FIRST — every code in\n"
+        "                     # REQUIRED_TIMEFRAMES plus the chart timeframe (that one\n"
+        "                     # is always present).  Missing = not supplied.\n"
         "           \"config\": {...the Traders Bot settings...},\n"
         "           \"helpers\": {\n"
         "               \"ema(values, n)\", \"sma(values, n)\", \"rsi(values, n=14)\",\n"
@@ -254,7 +269,10 @@ def build_prompt(strategy: dict | None, cfg: dict | None = None,
         f"  symbols        : {', '.join(cfg.get('symbols') or []) or '(the watchlist)'}\n"
         f"  chart timeframe: {cfg.get('timeframe') or 'M15'}\n"
         f"  confirm tf     : {cfg.get('confirm_timeframe') or '(none)'}\n"
-        f"  candles handed over: about {int(cfg.get('candles') or 220)} per call\n\n"
+        f"  candles handed over: about {int(cfg.get('candles') or 220)} per call\n"
+        f"  extra timeframes   : whatever your REQUIRED_TIMEFRAMES declares — JMAK\n"
+        f"                       fetches each of them from MetaTrader and puts them in\n"
+        f"                       ctx[\"frames\"] (the chart timeframe is always there)\n\n"
     )
     where = (
         f"WHERE TO PUT THE FILE — exactly this path:\n"
@@ -285,6 +303,12 @@ def build_prompt(strategy: dict | None, cfg: dict | None = None,
         "up are the ones passing, \"SELL\" when the steps that point down pass, \"\" when the "
         "strategy is not giving a trade right now. A step that is only a filter (a session, "
         "a volatility rule) must be reported too — if it fails, return \"side\": \"\".\n"
+        "  * TIMEFRAMES ARE DECLARED, NOT ASSUMED. If a step is written for another "
+        "timeframe (Daily, H4, H1, 2m …), put REQUIRED_TIMEFRAMES = (\"D1\", \"H4\", \"H1\", \"M2\") "
+        "at module level and read those series from ctx[\"frames\"] — JMAK fetches each "
+        "of them from MetaTrader, OLDEST FIRST like candles. Only aggregate from the chart "
+        "candles when a frame is missing from ctx[\"frames\"]. Never assume the chart "
+        "timeframe is 5m or 15m — it is ctx[\"timeframe\"].\n"
         "  * ONE SCRIPT, EVERY CHART. It is called for every symbol and every timeframe, so "
         "never hard-code a symbol, a price, a date or a fixed bar count. If there are not "
         "enough candles for the strategy, return \"side\": \"\" instead of crashing.\n"
@@ -422,17 +446,33 @@ def normalise(result) -> tuple:
     return out, problems
 
 
-def make_ctx(symbol: str = "", timeframe: str = "", cfg: dict | None = None) -> dict:
-    """The ``ctx`` argument a scanner script receives."""
+def make_ctx(symbol: str = "", timeframe: str = "", cfg: dict | None = None,
+             frames: dict | None = None) -> dict:
+    """The ``ctx`` argument a scanner script receives.
+
+    ``frames`` — ``{timeframe: candles}`` for every timeframe the script declared
+    in its module-level ``REQUIRED_TIMEFRAMES`` plus the chart timeframe.  Every
+    list is OLDEST FIRST, like ``candles``.  The key is always there (at least
+    the chart timeframe), so ``ctx["frames"].get("D1")`` never raises.
+    """
     tb = _tb()
 
     def closes(candles):
         return [float(c["close"]) for c in candles]
 
+    chart_tf = str(timeframe or "").strip().upper()
+    fr = {}
+    for k, v in (frames or {}).items():
+        code = str(k or "").strip().upper()
+        if code and isinstance(v, (list, tuple)) and len(v):
+            fr[code] = list(v)
+
     return {
-        "symbol": str(symbol or "").upper(),
-        "timeframe": str(timeframe or "").upper(),
+        "symbol": str(symbol or "").strip(),          # the broker's own spelling
+        "timeframe": chart_tf,
         "config": dict(cfg or {}),
+        "frames": fr,
+        "frames_available": sorted(fr.keys()),
         "helpers": {"ema": tb.ema, "sma": tb.sma, "rsi": tb.rsi, "atr": tb.atr,
                     "swing_points": tb.swing_points, "find_fvgs": tb.find_fvgs,
                     "closes": closes},

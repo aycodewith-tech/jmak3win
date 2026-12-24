@@ -14,6 +14,26 @@ from __future__ import annotations
 
 import os, sys, re, json, time, uuid, queue, shlex, shutil, signal, socket
 import base64, hashlib, threading, subprocess, tempfile, argparse, platform
+
+# Windows: pythonw has no console, so every console child (powershell, tasklist,
+# pip, winget, shutdown ...) would pop its own black window.  CREATE_NO_WINDOW stops it.
+_NW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+# Windows belt-and-braces: ANY subprocess.Popen() that does not pass its own
+# creationflags gets CREATE_NO_WINDOW.  JMAK runs under pythonw (no console), so
+# without this every console child — the 4 MCP stdio servers first of all —
+# allocates its own console and Windows Terminal pops a window for each one.
+if os.name == "nt" and _NW and not getattr(subprocess.Popen, "_jmak_nowindow", False):
+    _jmak_orig_popen = subprocess.Popen
+
+    class _JmakPopen(_jmak_orig_popen):          # subclass keeps isinstance() true
+        _jmak_nowindow = True
+
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("creationflags", _NW)
+            super().__init__(*args, **kwargs)
+
+    subprocess.Popen = _JmakPopen
 import logging, webbrowser, textwrap
 from datetime import datetime, timedelta
 from collections import OrderedDict
@@ -44,7 +64,7 @@ WEB_HTML = r'''<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
 <meta name="theme-color" content="#212121">
-<title>JMAK — macOS Agent</title>
+<title>JMAK 3 — AI Desktop Agent</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
 <style>
@@ -3100,10 +3120,18 @@ async function tbScanNow() {
 /* ── TAB 2 — strategy & scan settings ──────────────────────────────────── */
 function tbSettingsHTML() {
   const s = tbSettings();
-  const tfs = (tbData.timeframes || ['M5','M15','H1','H4','D1']).map(t =>
-    `<option value="${t}"${s.timeframe === t ? ' selected' : ''}>${t}</option>`).join('');
-  const cfs = ['<option value="">— none —</option>'].concat((tbData.timeframes || []).map(t =>
-    `<option value="${t}"${s.confirm_timeframe === t ? ' selected' : ''}>${t}</option>`)).join('');
+  // every MetaTrader 5 timeframe — the user picks, nothing is hard-coded
+  const tfList = (tbData.timeframes && tbData.timeframes.length ? tbData.timeframes
+                  : ['M1','M2','M3','M4','M5','M6','M10','M12','M15','M20','M30',
+                     'H1','H2','H3','H4','H6','H8','H12','D1','W1','MN1']);
+  const tfLabel = t => {
+    const c = (tbData.timeframe_choices || []).find(x => x.id === t);
+    return c && c.label ? c.label : t;
+  };
+  const tfs = tfList.map(t =>
+    `<option value="${t}"${s.timeframe === t ? ' selected' : ''}>${tfLabel(t)}</option>`).join('');
+  const cfs = ['<option value="">— none —</option>'].concat(tfList.map(t =>
+    `<option value="${t}"${s.confirm_timeframe === t ? ' selected' : ''}>${tfLabel(t)}</option>`)).join('');
   const strats = ['<option value="">— none —</option>'].concat((tbData.strategies || []).map(x =>
     `<option value="${esc(x.id)}"${s.strategy_id === x.id ? ' selected' : ''}>${esc(x.name)} (${x.steps} steps)</option>`)).join('');
   return `<div id="tb-status">${tbStatusHTML()}</div>
@@ -3123,12 +3151,13 @@ function tbSettingsHTML() {
                 <button class="btn-secondary btn-sm" onclick="tbViewScript()">📄 View the script</button>`,
                'JMAK writes a Python script that hunts your exact steps; the bot then runs that script offline (no AI, no API tokens)')}
       ${dkCell('Chart timeframe (where the signal forms)', `<select id="tb-timeframe">${tfs}</select>`)}
-      ${dkCell('Confirmation timeframe (lower)', `<select id="tb-confirm_tf">${cfs}</select>`,
-               'Your strategy is checked on this timeframe too — the signal only counts as confirmed when your steps agree there as well')}
+      ${dkCell('Confirmation timeframe (any — higher or lower)', `<select id="tb-confirm_tf">${cfs}</select>`,
+               'Your strategy is checked on this timeframe too — higher OR lower than the chart timeframe. ' +
+               'The signal only counts as confirmed when your steps agree there as well. Leave it on the none entry to scan the chart timeframe alone.')}
       ${dkCell('Symbols to scan — your watchlist',
-               `<input type="text" id="tb-symbols" value="${esc((s.symbols || []).join(', '))}" placeholder="EURUSD, GBPUSD, XAUUSD">
+               `<input type="text" id="tb-symbols" value="${esc((s.symbols || []).join(', '))}" placeholder="EURUSD, XAUUSD, Volatility 75 Index, Volatility*">
                 <button class="btn-secondary btn-sm" style="margin-top:6px" onclick="tbPickSymbols()">📋 Choose pairs from my broker</button>`,
-               'Type the symbols separated by commas, or press 📋 to tick them from your broker\'s own list')}
+               'Type the symbols separated by commas, spelled exactly as your broker spells them (Volatility 75 Index). A * is a wildcard: Volatility* scans every Volatility index and * scans the whole broker list. Or press 📋 to tick them from your broker\'s own list')}
       ${dkCell('Candles to read per symbol',
                `<input type="number" id="tb-candles" min="60" max="1000" step="10" value="${esc(s.candles)}">`)}
     </div>
@@ -3285,7 +3314,8 @@ let tbSymAll = [];          // the broker's instrument list
 let tbSymSel = null;        // Set — the ones that are ticked
 async function tbPickSymbols() {
   const cur = (($('tb-symbols') || {}).value || '');
-  tbSymSel = new Set(cur.split(',').map(x => x.trim().toUpperCase()).filter(Boolean));
+  // the spelling is kept exactly as it is in the box — never upper-cased
+  tbSymSel = new Set(cur.split(',').map(x => x.trim()).filter(Boolean));
   tbSymAll = [];
   document.querySelectorAll('[data-sym-modal]').forEach(el => el.remove());
   const m = document.createElement('div'); m.className = 'modal-bg';
@@ -3309,6 +3339,16 @@ async function tbPickSymbols() {
   const d = await api('/api/tradersbot/symbols');
   tbSymAll = (d && d.ok && (d.symbols || []).length) ? d.symbols : [];
   tbSymSource = (d && d.ok) ? (d.source || '') : '';
+  // MetaTrader looks a symbol up by its exact name ("Volatility 75 Index"), so
+  // match what the user typed against the broker list ignoring case only —
+  // the broker's own spelling is what gets ticked and saved.
+  if (tbSymAll.length && tbSymSel.size) {
+    const byUp = {};
+    tbSymAll.forEach(x => { byUp[String(x).toUpperCase()] = x; });
+    const fixed = new Set();
+    tbSymSel.forEach(x => fixed.add(byUp[String(x).toUpperCase()] || x));
+    tbSymSel = fixed;
+  }
   if (!tbSymAll.length) {
     // MetaTrader 5 is not reachable — still let the user tick / untick what they already have
     tbSymAll = Array.from(tbSymSel);
@@ -4061,21 +4101,51 @@ def _whisper_cfg(agent) -> Optional[dict]:
 
 
 def _webview_available() -> bool:
-    """True when pywebview + Cocoa can open a real native window."""
+    """True when a real native window can be opened on THIS system.
+
+    macOS  → pywebview + Cocoa (objc / AppKit).
+    Windows → pywebview + EdgeChromium (pythonnet + the WebView2 runtime).
+    """
     try:
         import webview  # noqa: F401
-        import objc     # noqa: F401
-        import AppKit   # noqa: F401
-        return True
     except Exception:
         return False
+    if sys.platform == "darwin":
+        try:
+            import objc     # noqa: F401
+            import AppKit   # noqa: F401
+            return True
+        except Exception:
+            return False
+    if os.name == "nt":
+        try:
+            import clr      # noqa: F401  (pythonnet — WinForms + WebView2)
+        except Exception:
+            return False
+        try:
+            import winreg
+            for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    winreg.OpenKey(root, r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients"
+                                         r"\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}")
+                    return True                    # WebView2 runtime is installed
+                except OSError:
+                    continue
+        except Exception:
+            pass
+        import glob as _glob
+        return bool(_glob.glob(os.path.join(os.environ.get("ProgramFiles(x86)", ""),
+                                            "Microsoft", "EdgeWebView", "Application", "*")))
+    return True
 
 
 def run_native_window(web, url, title=None, width=1320, height=900):
-    """Open JMAK in its own native macOS window (no browser tab, no terminal).
+    """Open JMAK in its own native window — no browser tab, no address bar.
 
-    Blocks until the window is closed; the HTTP server keeps running on a
-    background thread so the page (and the hold-to-talk API) stays responsive.
+    macOS → pywebview/Cocoa.   Windows → pywebview/EdgeChromium (WebView2), a
+    real application window with the JMAK icon in the task bar.  Blocks until
+    the window is closed; the HTTP server keeps running on a background thread
+    so the page (and the hold-to-talk API) stays responsive.
     """
     import webview
     win = webview.create_window(
@@ -4084,8 +4154,18 @@ def run_native_window(web, url, title=None, width=1320, height=900):
         background_color="#0f172a", text_select=True,
         confirm_close=False)
     web.window = win
+    kwargs = {"debug": False}
+    if sys.platform == "darwin":
+        kwargs["gui"] = "cocoa"
+    elif os.name == "nt":
+        kwargs["gui"] = "edgechromium"
+        kwargs["private_mode"] = False
+        try:
+            kwargs["storage_path"] = os.path.join(os.path.expanduser("~"), ".jmak", "webview")
+        except Exception:
+            pass
     try:
-        webview.start(gui="cocoa", debug=False)
+        webview.start(**kwargs)
     except TypeError:
         webview.start()
     finally:
@@ -5003,11 +5083,30 @@ class WebServer:
 
 
 def install_home_shortcut(script_path):
-    """Write a double-clickable launcher (.command) into <JMAK_HOME>/shortcuts."""
+    """Write a double-clickable launcher into <JMAK_HOME>/shortcuts.
+
+    Windows → JMAK.cmd (starts JMAK in its own window, no console left behind).
+    macOS   → JMAK.command.
+    """
     os.makedirs(SHORTCUTS_DIR, exist_ok=True)
+    workdir = os.path.dirname(os.path.abspath(script_path))
+    if os.name == "nt":
+        launcher = os.path.join(SHORTCUTS_DIR, "JMAK.cmd")
+        try:
+            exe = sys.executable
+            pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+            with open(launcher, "w", encoding="utf-8", newline="\r\n") as f:
+                f.write("@echo off\n")
+                f.write("rem JMAK — double-click launcher (Windows)\n")
+                f.write(f'cd /d "{workdir}"\n')
+                f.write(f'start "" "{(pyw if os.path.exists(pyw) else exe)}" '
+                        f'"{os.path.abspath(script_path)}" %*\n')
+            print(f"[{BRAND}] shortcut: {launcher}", file=sys.stderr)
+        except Exception as e:
+            print(f"[{BRAND}] shortcut failed: {e}", file=sys.stderr)
+        return
     launcher = os.path.join(SHORTCUTS_DIR, "JMAK.command")
     try:
-        workdir = os.path.dirname(os.path.abspath(script_path))
         with open(launcher, "w", encoding="utf-8") as f:
             f.write("#!/bin/zsh\n")
             f.write("# JMAK — double-click launcher (macOS)\n")
@@ -5018,9 +5117,16 @@ def install_home_shortcut(script_path):
     except Exception as e: print(f"[{BRAND}] shortcut failed: {e}", file=sys.stderr)
 
 def open_browser(url):
+    """Open the URL in the default browser — only used with --browser / --no-native."""
+    if os.name == "nt":
+        try:
+            os.startfile(url)          # Windows shell — default browser
+            return
+        except Exception as e:
+            print(f"[{BRAND}] browser: {e}", file=sys.stderr)
     try:
         subprocess.Popen(["open", url], stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL)          # /usr/bin/open on macOS
+                         stderr=subprocess.DEVNULL, creationflags=_NW)          # /usr/bin/open on macOS
     except Exception as e:
         try: webbrowser.open(url)
         except Exception:
