@@ -53,19 +53,24 @@ module, so a user profile / backup picks it up automatically:
 from __future__ import annotations
 
 import csv
+import fnmatch
 import io
 import json
 import math
 import os
+import re
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 
 import desk
 
 # ---------------------------------------------------------------------------
 # constants
 # ---------------------------------------------------------------------------
+TB_PATCH_LEVEL = "2026-12-24-candle-order-frames-contract-real-errors"
+
 MODES = ("scanner", "entry", "ai")
 
 MODE_LABELS = {
@@ -119,15 +124,102 @@ def script_error(code: str) -> str:
         pass
     return "The Traders Bot cannot scan: " + (code or "no scanner script") + ". " + NO_SCRIPT_HINT
 
-TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1", "H4", "D1")
+# ---------------------------------------------------------------------------
+# timeframes — the USER chooses; nothing here is fixed to 5m or 15m
+# ---------------------------------------------------------------------------
+# Every timeframe MetaTrader 5 offers (they match mt5.TIMEFRAME_* one for one).
+TIMEFRAMES = ("M1", "M2", "M3", "M4", "M5", "M6", "M10", "M12", "M15", "M20",
+              "M30", "H1", "H2", "H3", "H4", "H6", "H8", "H12",
+              "D1", "W1", "MN1")
+
+# readable names for the dashboard dropdown
+TIMEFRAME_LABELS = {
+    "M1": "M1 — 1 minute", "M2": "M2 — 2 minutes", "M3": "M3 — 3 minutes",
+    "M4": "M4 — 4 minutes", "M5": "M5 — 5 minutes", "M6": "M6 — 6 minutes",
+    "M10": "M10 — 10 minutes", "M12": "M12 — 12 minutes", "M15": "M15 — 15 minutes",
+    "M20": "M20 — 20 minutes", "M30": "M30 — 30 minutes",
+    "H1": "H1 — 1 hour", "H2": "H2 — 2 hours", "H3": "H3 — 3 hours",
+    "H4": "H4 — 4 hours", "H6": "H6 — 6 hours", "H8": "H8 — 8 hours",
+    "H12": "H12 — 12 hours",
+    "D1": "D1 — 1 day", "W1": "W1 — 1 week", "MN1": "MN1 — 1 month",
+}
+
+_TF_UNIT_WORDS = {
+    "M": ("M", "MIN", "MINS", "MINUTE", "MINUTES"),
+    "H": ("H", "HR", "HRS", "HOUR", "HOURS"),
+    "D": ("D", "DAY", "DAILY", "DAYS"),
+    "W": ("W", "WK", "WEEK", "WEEKLY", "WEEKS"),
+    "MN": ("MN", "MO", "MTH", "MONTH", "MONTHLY", "MONTHS"),
+}
+
+
+def canon_timeframe(v, default: str = "") -> str:
+    """The timeframe the user asked for, written the way MetaTrader 5 wants it.
+
+    ``M15`` · ``15`` · ``15m`` · ``15 min`` · ``4h`` · ``H4`` · ``1 day`` ·
+    ``D1`` · ``weekly`` · ``W1`` · ``monthly`` · ``MN1`` are all understood.
+    Whatever the user picks is kept — a timeframe is never quietly replaced by
+    a hard-coded ``M15`` or ``M5``.  Only a value that is not a timeframe at
+    all falls back to ``default``.
+    """
+    raw = str(v if v is not None else "").strip().upper()
+    for ch in (" ", "_", "-", "\t", "\\"):
+        raw = raw.replace(ch, "")
+    if not raw:
+        return default
+    if raw in TIMEFRAMES:
+        return raw
+    if raw in ("1M", "M", "60", "60S", "60SEC", "1MIN"):
+        return "M1"
+    m = re.match(r"^(\d+)([A-Z]*)$", raw)          # 15 · 15M · 4H · 1D · 2W
+    if m:
+        num = int(m.group(1) or 0)
+        unit = m.group(2) or ""
+        if num > 0:
+            code = ""
+            if unit in _TF_UNIT_WORDS["M"] or unit == "":
+                code = "M%d" % num
+            elif unit in _TF_UNIT_WORDS["H"]:
+                code = "H%d" % num
+            elif unit in _TF_UNIT_WORDS["D"]:
+                code = "D%d" % num
+            elif unit in _TF_UNIT_WORDS["W"]:
+                code = "W%d" % num
+            elif unit in _TF_UNIT_WORDS["MN"]:
+                code = "MN%d" % num
+            if code:
+                return code
+    for prefix in ("MN", "H", "D", "W", "M"):      # "hourly" · "daily" · "weekly"
+        if raw in _TF_UNIT_WORDS[prefix]:
+            return prefix + "1"
+    return default
+
+
+def timeframe_choices() -> list:
+    """Every timeframe the user may choose (what the dashboard dropdown shows)."""
+    return [{"id": t, "label": TIMEFRAME_LABELS.get(t, t)} for t in TIMEFRAMES]
+
+
+# ---------------------------------------------------------------------------
+# watchlist — the user\'s own spelling is sacred
+# ---------------------------------------------------------------------------
+# How many symbols one watchlist may hold.  The whole broker list fits (all the
+# Volatility indices, Boom/Crash, every pair).
+MAX_WATCHLIST = 400
+
+# the broker\'s instrument names, cached, so a big watchlist does not ask
+# MetaTrader for the whole list once per symbol
+_SYM_CACHE = {"at": 0.0, "tried": 0.0, "names": [], "by_up": {}, "source": ""}
+_SYM_TTL = 900.0
+_SYM_RETRY = 120.0
 
 DEFAULTS = {
     "mode": "scanner",
     "enabled": False,
     "auto_scan": False,
     "scan_interval_seconds": 60,
-    "timeframe": "M15",
-    "confirm_timeframe": "M5",
+    "timeframe": "M15",           # a starting point only — the user sets this
+    "confirm_timeframe": "",      # "" = no second timeframe until the user picks one
     "candles": 220,
     "symbols": ["EURUSD", "GBPUSD", "USDJPY", "XAUUSD"],
     "strategy_id": "",            # the user's strategy from the Trading section
@@ -236,19 +328,27 @@ def normalise(payload: dict | None, base: dict | None = None) -> dict:
         elif k == "mode":
             s = str(v or "scanner").strip().lower()
             out[k] = s if s in MODES else "scanner"
-        elif k == "timeframe" or k == "confirm_timeframe":
-            s = str(v or "M15").strip().upper()
-            out[k] = s if s in TIMEFRAMES else ("M15" if k == "timeframe" else "M5")
+        elif k == "timeframe":
+            # whatever the user chose — never silently swapped for M15
+            out[k] = canon_timeframe(v, out.get("timeframe") or "M15")
+        elif k == "confirm_timeframe":
+            # "" is a real answer (no second timeframe); any timeframe is allowed,
+            # higher OR lower than the chart timeframe
+            out[k] = canon_timeframe(v, "")
         elif k == "symbols":
             if isinstance(v, str):
-                v = [x for x in v.replace(";", ",").split(",")]
+                v = [x for x in v.replace(";", ",").replace("\n", ",").split(",")]
             seen, clean = set(), []
-            for s in (v or []):
-                s = str(s or "").strip().upper()
-                if s and s not in seen:
-                    seen.add(s)
-                    clean.append(s[:24])
-            out[k] = clean[:60]
+            for raw in (v or []):
+                name = str(raw or "").strip()   # the spelling is kept as typed
+                if not name:                    # it is NEVER upper-cased — MT5
+                    continue                    # looks names up exactly
+                key = name.upper()
+                if key in seen:
+                    continue
+                seen.add(key)
+                clean.append(name[:64])
+            out[k] = clean[:MAX_WATCHLIST]
         elif k in ("strategy_id", "strategy_name"):
             out[k] = str(v or "").strip()[:120]
         elif k in _RANGE:
@@ -407,7 +507,7 @@ def _pick(row: dict, field: str):
     return None
 
 
-def parse_candles(text) -> list:
+def _parse_candles_raw(text) -> list:
     """Parse whatever the MetaTrader MCP server answered into candle dicts.
 
     Tolerant by design: CSV with a header (what the MT5 MCP server returns),
@@ -464,6 +564,79 @@ def parse_candles(text) -> list:
     except Exception:
         pass
     return out
+
+
+def _time_key(t):
+    """Epoch seconds for whatever a candle's "time" holds.  ``None`` when unreadable."""
+    if t is None:
+        return None
+    if isinstance(t, (int, float)):
+        v = float(t)
+        return v / 1000.0 if v > 1e11 else v
+    s = str(t).strip()
+    if not s:
+        return None
+    if re.fullmatch(r"-?\d+(\.\d+)?", s):
+        v = float(s)
+        return v / 1000.0 if v > 1e11 else v
+    iso = s.replace("Z", "+00:00").replace("z", "+00:00")
+    if re.match(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?(\.\d+)?([+-]\d{2}:?\d{2})?$", iso):
+        body = iso
+        if re.search(r"[+-]\d{2}:?\d{2}$", body):
+            body = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", body)
+        else:
+            body += "+00:00"
+        try:
+            dt = datetime.fromisoformat(body)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
+                "%Y.%m.%d %H:%M:%S", "%Y.%m.%d %H:%M", "%d.%m.%Y %H:%M"):
+        try:
+            return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc).timestamp()
+        except Exception:
+            continue
+    return None
+
+
+def oldest_first(candles: list) -> list:
+    """The series the way the scanner contract promises it: OLDEST FIRST.
+
+    The MetaTrader MCP server answers NEWEST first, which makes the whole chart
+    read backwards — "recent" structure, sweeps and FVG retests would all be
+    taken from the wrong end.  Ascending input is left alone, descending input is
+    turned round, a mixed series is sorted by time, and when no time can be
+    parsed the order is left untouched.
+    """
+    rows = list(candles or [])
+    if len(rows) < 2:
+        return rows
+    keys = []
+    for r in rows:
+        if not isinstance(r, dict):
+            return rows
+        k = _time_key(r.get("time"))
+        if k is None:
+            return rows
+        keys.append(k)
+    if all(keys[i] <= keys[i + 1] for i in range(len(keys) - 1)):
+        return rows                      # already oldest-first
+    if all(keys[i] >= keys[i + 1] for i in range(len(keys) - 1)):
+        return rows[::-1]                # newest-first — turn it round
+    return [r for _k, r in sorted(zip(keys, rows), key=lambda kr: kr[0])]
+
+
+def parse_candles(text) -> list:
+    """Parse whatever the MetaTrader MCP server answered, OLDEST FIRST.
+
+    Tolerant by design: CSV with a header (what the MT5 MCP server returns),
+    CSV without a header, a list of dicts, or JSON — and the rows are re-ordered
+    so ``candles[-1]`` is always the newest bar, whatever order they arrived in.
+    """
+    return oldest_first(_parse_candles_raw(text))
 
 
 def _normalise_positional(cells: list):
@@ -529,10 +702,17 @@ def provider_name(mcp=None) -> str:
 
 
 def get_candles(mcp, symbol: str, timeframe: str, count: int = 220) -> tuple:
-    """``(ok, candles, error)`` — MCP server first, then the local connection."""
-    symbol = str(symbol or "").upper()
-    timeframe = str(timeframe or "M15").upper()
+    """``(ok, candles, error)`` — MCP server first, then the local connection.
+
+    The error text is MetaTrader's own reason: a wrong symbol spelling, an
+    unsupported timeframe or an empty answer is reported verbatim.  The words
+    "no MetaTrader 5 connection" only appear when neither the MCP server nor the
+    local MetaTrader5 package exists at all.
+    """
+    symbol = resolve_symbol(symbol, mcp)        # the broker's own spelling
+    timeframe = canon_timeframe(timeframe, "M15")
     count = int(count or 220)
+    reasons = []
 
     if mcp is not None:
         ok, txt = desk.mcp_call(mcp, "get_candles_latest",
@@ -542,26 +722,132 @@ def get_candles(mcp, symbol: str, timeframe: str, count: int = 220) -> tuple:
             candles = parse_candles(txt)
             if candles:
                 return True, candles[-count:], ""
+            reasons.append(f"MetaTrader returned no candles for {symbol} on {timeframe}")
+        else:
+            msg = " ".join(str(txt or "").split())[:300]
+            if msg and ("not registered" in msg or "no MCP manager" in msg):
+                pass                              # the MCP server itself is absent
+            else:
+                reasons.append(f"the MCP server refused {symbol} on {timeframe}: "
+                               f"{msg or 'no reason given'}")
 
     mt5 = local_mt5()
     if mt5 is not None:
         try:
             tf = getattr(mt5, "TIMEFRAME_" + timeframe, None)
-            if tf is not None:
-                if not mt5.initialize():
-                    return False, [], "local MetaTrader5 could not initialise"
+            if tf is None:
+                reasons.append(f"MetaTrader 5 has no timeframe {timeframe}")
+            elif not mt5.initialize():
+                reasons.append("local MetaTrader5 could not initialise")
+            else:
                 rates = mt5.copy_rates_from_pos(symbol, tf, 0, count)
                 if rates is not None and len(rates):
-                    return True, [{"time": str(r["time"]), "open": float(r["open"]),
-                                   "high": float(r["high"]), "low": float(r["low"]),
-                                   "close": float(r["close"]),
-                                   "volume": float(r["tick_volume"])} for r in rates], ""
-                return False, [], f"local MetaTrader5 returned no candles for {symbol}"
+                    rows = [{"time": str(r["time"]), "open": float(r["open"]),
+                             "high": float(r["high"]), "low": float(r["low"]),
+                             "close": float(r["close"]),
+                             "volume": float(r["tick_volume"])} for r in rates]
+                    return True, oldest_first(rows)[-count:], ""
+                reasons.append(f"local MetaTrader5 returned no candles for {symbol} "
+                               f"on {timeframe}")
         except Exception as e:
-            return False, [], f"local MetaTrader5: {type(e).__name__}: {e}"
+            reasons.append(f"local MetaTrader5: {type(e).__name__}: {e}")
 
-    return False, [], "no MetaTrader 5 connection (MCP server not connected and the " \
-                      "MetaTrader5 python package is not installed)"
+    if reasons:
+        return False, [], "; ".join(reasons[:3])
+    return False, [], ("no MetaTrader 5 connection (the 'metatrader' MCP server is not "
+                       "registered and the MetaTrader5 python package is not installed)")
+
+def symbol_cache(mcp=None, refresh: bool = False) -> dict:
+    """The broker's instrument names, remembered for a few minutes."""
+    now = time.time()
+    if not refresh and _SYM_CACHE["names"] and (now - _SYM_CACHE["at"]) < _SYM_TTL:
+        return _SYM_CACHE
+    if not refresh and (now - _SYM_CACHE["tried"]) < _SYM_RETRY:
+        return _SYM_CACHE
+    _SYM_CACHE["tried"] = now
+    try:
+        res = broker_symbols(mcp)
+    except Exception:
+        res = {"ok": False, "symbols": [], "source": ""}
+    names = [str(n).strip() for n in (res.get("symbols") or []) if str(n).strip()]
+    if names:
+        _SYM_CACHE.update({"at": now, "names": names,
+                           "source": res.get("source", "") or "",
+                           "by_up": {n.upper(): n for n in names}})
+    return _SYM_CACHE
+
+
+def _norm_symbol(name) -> str:
+    """Letters and digits only, lower case — for tolerant symbol matching."""
+    return re.sub(r"[^a-z0-9]", "", str(name or "").lower())
+
+
+def resolve_symbol(symbol, mcp=None) -> str:
+    """The broker's own spelling of a symbol.
+
+    MetaTrader 5 looks a symbol up by its exact name, so "volatility 75 index"
+    has to become "Volatility 75 Index" when that is what the broker calls it.
+    A name that was cut short upstream ("Volatility 100 (1s) Inde") is repaired
+    through a UNIQUE prefix match.  When the broker list cannot be read, or
+    nothing matches unambiguously, the name is returned exactly as the user
+    typed it — it is never turned into CAPS.
+    """
+    name = str(symbol or "").strip()
+    if not name:
+        return ""
+    cache = symbol_cache(mcp)
+    hit = cache.get("by_up", {}).get(name.upper())
+    if hit:
+        return hit
+    names = cache.get("names") or []
+    if not names:
+        return name
+    want = _norm_symbol(name)
+    if not want:
+        return name
+    same = [n for n in names if _norm_symbol(n) == want]
+    if len(same) == 1:
+        return same[0]
+    pref = [n for n in names if _norm_symbol(n).startswith(want)]
+    if len(pref) == 1:
+        return pref[0]
+    return name
+
+
+def expand_watchlist(items, mcp=None) -> list:
+    """The symbols to scan — the user's watchlist exactly as they wrote it.
+
+    * the spelling the user typed is kept (never upper-cased);
+    * a name the broker spells differently is mapped to the broker's spelling;
+    * ``*`` is a wildcard, so ``Volatility*`` scans EVERY Volatility index the
+      broker offers and ``*`` alone scans the whole broker list.
+    """
+    flat = []
+    for it in (items or []):
+        if isinstance(it, str):
+            flat += [x for x in it.replace(";", ",").replace("\n", ",").split(",")]
+        elif isinstance(it, (list, tuple, set)):
+            flat += list(it)
+    names = symbol_cache(mcp).get("names") or []
+    out, seen = [], set()
+    for raw in flat:
+        name = str(raw or "").strip()
+        if not name:
+            continue
+        if any(ch in name for ch in "*?["):
+            pat = name.upper()
+            picks = [n for n in names if fnmatch.fnmatchcase(n.upper(), pat)]
+            if not picks:
+                continue                       # nothing on this broker matches
+        else:
+            picks = [resolve_symbol(name, mcp)]
+        for p in picks:
+            key = p.upper()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(p)
+    return out
 
 
 def _parse_symbol_list(text) -> list:
@@ -879,14 +1165,90 @@ def strategy_brief(strategy: dict | None, meta: dict | None = None) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# what the scanner script needs — declared BY THE SCRIPT, never hard-coded
+# ---------------------------------------------------------------------------
+MAX_REQUIRED_TIMEFRAMES = 8
+
+
+def tf_minutes(code) -> int:
+    """Minutes in a MetaTrader timeframe code — M2, M45, H2, D1, W1, MN1 …  0 = junk."""
+    m = re.match(r"^(MN|M|H|D|W)(\d+)$", str(code or "").strip().upper())
+    if not m:
+        return 0
+    unit, n = m.group(1), int(m.group(2))
+    if n <= 0:
+        return 0
+    return n * {"M": 1, "H": 60, "D": 1440, "W": 10080, "MN": 43200}[unit]
+
+
+def required_timeframes(script) -> list:
+    """The extra timeframes the scanner script asks for, e.g. ("D1","H4","H1","M2").
+
+    The script declares them at module level (``REQUIRED_TIMEFRAMES = (...)``);
+    JMAK reads that declaration and fetches those frames from MetaTrader.  A
+    script that declares nothing runs on the chart timeframe alone — no
+    timeframe is ever assumed to be 5m or 15m.
+    """
+    if script is None:
+        return []
+    raw = getattr(script, "REQUIRED_TIMEFRAMES", None)
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw = [x for x in re.split(r"[,\s]+", raw) if x]
+    try:
+        items = list(raw)
+    except TypeError:
+        return []
+    out = []
+    for item in items:
+        code = canon_timeframe(item, "")
+        if not code or not tf_minutes(code) or code in out:
+            continue
+        out.append(code)
+        if len(out) >= MAX_REQUIRED_TIMEFRAMES:
+            break
+    return out
+
+
+def frames_for(mcp, symbol: str, cfg: dict | None = None, script=None,
+               chart_tf: str = "", chart_candles: list | None = None) -> dict:
+    """``{timeframe: candles}`` — the chart timeframe plus every frame the script declares.
+
+    Nothing is hard-coded to 5m or 15m: the frames come from the user's own
+    settings and from the script's own ``REQUIRED_TIMEFRAMES``.  A frame that
+    cannot be fetched is simply left out — the script then works from what it
+    did get instead of crashing.
+    """
+    cfg = cfg or {}
+    out = {}
+    tf = canon_timeframe(chart_tf or cfg.get("timeframe"), "M15")
+    if tf and chart_candles:
+        out[tf] = list(chart_candles)
+    count = int(cfg.get("candles") or 220)
+    budget = float(cfg.get("frames_budget_seconds") or 25.0)
+    t0 = time.time()
+    for code in required_timeframes(script):
+        if code in out:
+            continue
+        if time.time() - t0 > budget:
+            break
+        ok, candles, _err = get_candles(mcp, symbol, code, count)
+        if ok and len(candles) >= 2:
+            out[code] = candles
+    return out
+
+
 def _confirm_timeframe(mcp, symbol: str, cfg: dict, script=None) -> dict:
     """Run JMAK's scanner script on the confirmation timeframe as well.
 
-    Nothing is hard-coded: the very same script is called on the lower timeframe
-    and the side it points to must match the main timeframe.
+    Nothing is hard-coded: the very same script is called on whatever second
+    timeframe the user chose — it may be lower OR higher than the chart
+    timeframe — and the side it points to must match.
     """
-    ctf = str(cfg.get("confirm_timeframe") or "").upper()
-    if not ctf or ctf == str(cfg.get("timeframe") or "").upper():
+    ctf = canon_timeframe(cfg.get("confirm_timeframe"), "")
+    if not ctf or ctf == canon_timeframe(cfg.get("timeframe"), ""):
         return {"ok": True, "detail": "same timeframe — no separate confirmation needed",
                 "side": ""}
     if script is None:
@@ -895,7 +1257,9 @@ def _confirm_timeframe(mcp, symbol: str, cfg: dict, script=None) -> dict:
     ok, candles, err = get_candles(mcp, symbol, ctf, 200)
     if not ok or len(candles) < 60:
         return {"ok": False, "detail": f"{ctf}: {err or 'no candles'}", "side": ""}
-    v = botscript.evaluate(script, candles, botscript.make_ctx(symbol, ctf, cfg))
+    frames = frames_for(mcp, symbol, cfg, script, ctf, candles)
+    v = botscript.evaluate(script, candles,
+                           botscript.make_ctx(symbol, ctf, cfg, frames))
     if not v.get("ok"):
         return {"ok": False, "side": "",
                 "detail": f"{ctf}: the scanner script failed — {v.get('error')}"}
@@ -937,7 +1301,8 @@ def _levels(side: str, price: float, candles: list, cfg: dict) -> dict:
 
 def build_signal(symbol: str, timeframe: str, candles: list, cfg: dict,
                  confirm: dict | None = None, script=None, verdict: dict | None = None,
-                 strategy: dict | None = None, meta: dict | None = None) -> dict | None:
+                 strategy: dict | None = None, meta: dict | None = None,
+                 frames: dict | None = None) -> dict | None:
     """Run JMAK's scanner script — the user's strategy — on these candles.
 
     Returns ``None`` when the strategy is not giving a trade right now.  Every
@@ -955,7 +1320,7 @@ def build_signal(symbol: str, timeframe: str, candles: list, cfg: dict,
             return None
     if verdict is None:
         verdict = botscript.evaluate(script, candles,
-                                     botscript.make_ctx(symbol, timeframe, cfg))
+                                     botscript.make_ctx(symbol, timeframe, cfg, frames))
     if not verdict.get("ok"):
         return None                                   # the script itself failed
     side = str(verdict.get("side") or "").upper()
@@ -984,7 +1349,7 @@ def build_signal(symbol: str, timeframe: str, candles: list, cfg: dict,
     steps = steps_in
     if confirm is not None:
         cok = bool(confirm.get("ok")) and (not confirm.get("side") or confirm["side"] == side)
-        steps.append({"name": f"JMAK's scanner on {cfg.get('confirm_timeframe') or 'M5'}",
+        steps.append({"name": f"JMAK's scanner on {cfg.get('confirm_timeframe') or 'the confirmation timeframe'}",
                       "ok": cok, "side": confirm.get("side", ""),
                       "detail": confirm.get("detail") or ""})
     steps.append({"name": "Reward is big enough", "ok": lv["rr"] >= float(cfg.get("min_rr") or 0),
@@ -1000,9 +1365,9 @@ def build_signal(symbol: str, timeframe: str, candles: list, cfg: dict,
     strat_steps = len(botscript.steps_of(strategy)) if strategy else total
     return {
         "id": uuid.uuid4().hex[:12],
-        "symbol": symbol.upper(),
+        "symbol": str(symbol or ""),        # real spelling, not CAPS
         "side": side,
-        "timeframe": timeframe.upper(),
+        "timeframe": canon_timeframe(timeframe, "M15"),
         "confirm_timeframe": cfg.get("confirm_timeframe", ""),
         "strategy": strat_name,
         "strategy_id": strat_id,
@@ -1023,6 +1388,7 @@ def build_signal(symbol: str, timeframe: str, candles: list, cfg: dict,
         "status": "watching",
         "source": "traders-bot (offline · JMAK scanner script)",
         "candles": _slim(candles, int(cfg.get("chart_bars") or 90)),
+        "frames_used": sorted((frames or {}).keys()),
         "chart": {"fvgs": [], "swings_high": [], "swings_low": []},
     }
 
@@ -1077,26 +1443,29 @@ def scan_symbol(mcp, symbol: str, cfg: dict, script=None, strategy: dict | None 
         script, strategy, meta, code = scanner_for(cfg)
         if script is None:
             return None, {"symbol": symbol, "ok": False, "error": script_error(code)}
-    verdict = botscript.evaluate(script, candles, botscript.make_ctx(symbol, tf, cfg))
+    frames = frames_for(mcp, symbol, cfg, script, tf, candles)
+    verdict = botscript.evaluate(script, candles,
+                                 botscript.make_ctx(symbol, tf, cfg, frames))
     if not verdict.get("ok"):
         return None, {"symbol": symbol, "ok": False,
                       "error": f"JMAK's scanner script failed: {verdict.get('error')}"}
     confirm = _confirm_timeframe(mcp, symbol, cfg, script)
     sig = build_signal(symbol, tf, candles, cfg, confirm=confirm, script=script,
-                       verdict=verdict, strategy=strategy, meta=meta)
+                       verdict=verdict, strategy=strategy, meta=meta, frames=frames)
     if not sig:
         return None, {"symbol": symbol, "ok": True, "error": "",
-                      "detail": "no confirmed setup"}
+                      "detail": "no confirmed setup", "frames": sorted(frames)}
     # the chart is drawn from the candles stored WITH the signal, so the
     # helper indices must be relative to those (they are a suffix of the list)
     sig["chart"] = _signal_extras(sig, _slim_candles(sig.get("candles") or []))
-    return sig, {"symbol": symbol, "ok": True, "error": "", "detail": sig["side"]}
+    return sig, {"symbol": symbol, "ok": True, "error": "", "detail": sig["side"],
+                 "frames": sorted(frames)}
 
 
 def scan(mcp, cfg: dict | None = None, symbols: list | None = None) -> dict:
     """Run one full offline scan over the watchlist.  Never raises."""
     cfg = normalise(cfg) if cfg else settings()
-    syms = [str(s).upper() for s in (symbols or cfg.get("symbols") or []) if str(s).strip()]
+    syms = expand_watchlist(symbols or cfg.get("symbols") or [], mcp)
     res = {"ok": True, "at": _iso(), "ts": time.time(), "symbols": len(syms),
            "found": [], "skipped": [], "errors": [], "provider": provider_name(mcp)}
     if not syms:
@@ -1166,7 +1535,7 @@ def enter(mcp, sig: dict, cfg: dict | None = None) -> dict:
 
     r = desk.risk()
     side = str(sig.get("side") or "").upper()
-    symbol = str(sig.get("symbol") or "").upper()
+    symbol = resolve_symbol(sig.get("symbol") or "", mcp)
     entry_px = _num(sig.get("entry"), 0.0)
     sl = _num(sig.get("sl"), 0.0)
     tp = _num(sig.get("tp"), 0.0)
@@ -1612,6 +1981,7 @@ def status_dict(mcp=None) -> dict:
         "settings": cfg,
         "modes": [{"id": m, "label": MODE_LABELS[m], "help": MODE_HELP[m]} for m in MODES],
         "timeframes": list(TIMEFRAMES),
+        "timeframe_choices": timeframe_choices(),
         "signals": sigs,
         "counts": counts,
         "strategies": strategies,

@@ -33,6 +33,10 @@ import time
 import html
 import threading
 import subprocess
+
+# Windows: pythonw has no console, so every console child (powershell, tasklist,
+# pip, winget, shutdown ...) would pop its own black window.  CREATE_NO_WINDOW stops it.
+_NW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 import sys
 from datetime import datetime
 from typing import Optional, Any, List, Dict
@@ -416,7 +420,7 @@ def _sapi_to_wave(text: str, out_path: str, rate: float = 1.0,
         p = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
                             "Bypass", "-EncodedCommand", enc],
                            capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=180)
+                           errors="replace", timeout=180, creationflags=_NW)
         if p.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
             return True, out_path
         return False, (p.stderr or "SAPI failed")[:300]
@@ -448,7 +452,7 @@ def synthesize_to_file(text: str, lang: str = DEFAULT_TTS_LANG,
             pass
         cmd += ["-r", str(int(200 * max(0.5, min(2.0, rate)))), "-o", out_path]
         try:
-            p = subprocess.run(cmd, input=text, text=True, capture_output=True, timeout=60)
+            p = subprocess.run(cmd, input=text, text=True, capture_output=True, timeout=60, creationflags=_NW)
             if p.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
                 return True, out_path
             return False, (p.stderr or "say failed")[:300]
@@ -463,7 +467,7 @@ def synthesize_to_file(text: str, lang: str = DEFAULT_TTS_LANG,
             try:
                 p = subprocess.run([exe, "-v", base, "-s", str(int(160 * rate)),
                                     "-w", out_path, text],
-                                   capture_output=True, text=True, timeout=60)
+                                   capture_output=True, text=True, timeout=60, creationflags=_NW)
                 if p.returncode == 0 and os.path.exists(out_path):
                     return True, out_path
                 return False, (p.stderr or "espeak failed")[:300]

@@ -12,6 +12,26 @@ from __future__ import annotations
 
 import os, sys, re, json, time, uuid, queue, shlex, shutil, signal, socket
 import base64, hashlib, threading, subprocess, tempfile, argparse, platform
+
+# Windows: pythonw has no console, so every console child (powershell, tasklist,
+# pip, winget, shutdown ...) would pop its own black window.  CREATE_NO_WINDOW stops it.
+_NW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+# Windows belt-and-braces: ANY subprocess.Popen() that does not pass its own
+# creationflags gets CREATE_NO_WINDOW.  JMAK runs under pythonw (no console), so
+# without this every console child — the 4 MCP stdio servers first of all —
+# allocates its own console and Windows Terminal pops a window for each one.
+if os.name == "nt" and _NW and not getattr(subprocess.Popen, "_jmak_nowindow", False):
+    _jmak_orig_popen = subprocess.Popen
+
+    class _JmakPopen(_jmak_orig_popen):          # subclass keeps isinstance() true
+        _jmak_nowindow = True
+
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("creationflags", _NW)
+            super().__init__(*args, **kwargs)
+
+    subprocess.Popen = _JmakPopen
 import logging, webbrowser, textwrap
 from datetime import datetime, timedelta
 from collections import OrderedDict, deque
@@ -35,7 +55,7 @@ def _has_pkg_mgr(): return _which("brew") is not None
 def _pip_install(pkg):
     try:
         r = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", pkg],
-                            capture_output=True, timeout=120)
+                            capture_output=True, timeout=120, creationflags=_NW)
         return r.returncode == 0
     except Exception: return False
 
@@ -44,7 +64,7 @@ def _pkg_install(pkg):
     try:
         print(f"  installing winget pkg: {pkg}...", file=sys.stderr, flush=True)
         r = subprocess.run(["winget", "install", "--silent", pkg],
-                            capture_output=True, timeout=600)
+                            capture_output=True, timeout=600, creationflags=_NW)
         return r.returncode == 0
     except Exception: return False
 
@@ -1486,7 +1506,7 @@ class WindowsDevice:
         if not flag:
             return False, f"unknown mode: {mode}"
         try:
-            subprocess.Popen(["shutdown", flag, "/t", "0"])
+            subprocess.Popen(["shutdown", flag, "/t", "0"], creationflags=_NW)
             return True, "restart initiated" if flag == "/r" else "shutdown initiated"
         except Exception as e:
             return False, f"{type(e).__name__}: {e}"
@@ -1532,7 +1552,7 @@ class WindowsDevice:
 def _mac_out(cmd, timeout=8):
     """Run a command, return stripped stdout ('' on any failure)."""
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, creationflags=_NW)
         return (r.stdout or "").strip()
     except Exception:
         return ""
@@ -1699,7 +1719,7 @@ class MacDevice:
         """Run a shell command on the Mac (zsh -lc so the user's PATH applies)."""
         try:
             r = subprocess.run(["/bin/zsh", "-lc", str(cmd)], capture_output=True,
-                               text=True, timeout=timeout)
+                               text=True, timeout=timeout, creationflags=_NW)
             out = r.stdout or ""
             if r.returncode != 0 and r.stderr:
                 out += ("\n" if out else "") + r.stderr
@@ -1712,7 +1732,7 @@ class MacDevice:
     def _osascript(self, script, timeout=20):
         try:
             r = subprocess.run(["osascript", "-e", script], capture_output=True,
-                               text=True, timeout=timeout)
+                               text=True, timeout=timeout, creationflags=_NW)
             return r.returncode == 0, (r.stdout or r.stderr or "").strip()
         except subprocess.TimeoutExpired:
             return False, f"timeout ({timeout}s)"
@@ -1743,7 +1763,7 @@ class MacDevice:
                                    f"jmak_shot_{uuid.uuid4().hex[:8]}.png")
         try:
             r = subprocess.run(["screencapture", "-x", "-t", "png", tmp],
-                               capture_output=True, timeout=20)
+                               capture_output=True, timeout=20, creationflags=_NW)
             if r.returncode != 0 or not os.path.exists(tmp):
                 self.last_error = (r.stderr or b"").decode("utf-8", "ignore") or \
                     "screencapture failed (Screen Recording permission?)"
@@ -1765,7 +1785,7 @@ class MacDevice:
                            "Install with: brew install cliclick")
         try:
             r = subprocess.run(["cliclick", *args], capture_output=True, text=True,
-                               timeout=20)
+                               timeout=20, creationflags=_NW)
             return r.returncode == 0, (r.stdout or r.stderr or "").strip()
         except Exception as e:
             return False, f"{type(e).__name__}: {e}"
@@ -1958,7 +1978,7 @@ class MacDevice:
         try:
             arg = "-a" if kind == "name" else "-a"
             r = subprocess.run(["open", arg, target], capture_output=True, text=True,
-                               timeout=25)
+                               timeout=25, creationflags=_NW)
             if r.returncode == 0:
                 return True, f"launched {app}"
             return False, (r.stderr or "").strip() or f"could not launch {app}"
@@ -1974,7 +1994,7 @@ class MacDevice:
             return True, f"quit {nm}"
         try:
             r = subprocess.run(["pkill", "-f", nm], capture_output=True, text=True,
-                               timeout=15)
+                               timeout=15, creationflags=_NW)
             if r.returncode == 0:
                 return True, f"killed {nm}"
         except Exception:
@@ -1983,7 +2003,7 @@ class MacDevice:
 
     def open_url(self, url):
         try:
-            subprocess.run(["open", str(url)], timeout=15)
+            subprocess.run(["open", str(url)], timeout=15, creationflags=_NW)
             return True, f"opened {url}"
         except Exception as e:
             return False, f"{type(e).__name__}: {e}"
@@ -1997,9 +2017,9 @@ class MacDevice:
             if p.endswith(".app"):
                 dst = os.path.join("/Applications", os.path.basename(p))
                 if os.path.abspath(p) != os.path.abspath(dst):
-                    subprocess.run(["cp", "-R", p, dst], timeout=300)
+                    subprocess.run(["cp", "-R", p, dst], timeout=300, creationflags=_NW)
                 return True, f"installed {os.path.basename(dst)}"
-            subprocess.run(["open", p], timeout=60)
+            subprocess.run(["open", p], timeout=60, creationflags=_NW)
             return True, f"opened installer {os.path.basename(p)}"
         except Exception as e:
             return False, f"{type(e).__name__}: {e}"
@@ -2186,7 +2206,7 @@ class MacDevice:
         try:
             r = subprocess.run(["networksetup", "-setairportpower", "en0",
                                 "on" if on else "off"],
-                               capture_output=True, text=True, timeout=25)
+                               capture_output=True, text=True, timeout=25, creationflags=_NW)
             return r.returncode == 0, (r.stdout or r.stderr or "").strip() or \
                 f"wifi {'on' if on else 'off'}"
         except Exception as e:
@@ -2229,7 +2249,7 @@ class MacDevice:
         if _which("brightness"):
             try:
                 subprocess.run(["brightness", str(pct / 100.0)], capture_output=True,
-                               timeout=15)
+                               timeout=15, creationflags=_NW)
                 return True, f"brightness set to {pct}%"
             except Exception as e:
                 return False, f"{type(e).__name__}: {e}"
@@ -2246,7 +2266,7 @@ class MacDevice:
 
     def wake_screen(self):
         try:
-            subprocess.run(["caffeinate", "-u", "-t", "1"], capture_output=True, timeout=10)
+            subprocess.run(["caffeinate", "-u", "-t", "1"], capture_output=True, timeout=10, creationflags=_NW)
             return True, "screen woken"
         except Exception as e:
             return False, f"{type(e).__name__}: {e}"
@@ -2264,7 +2284,7 @@ class MacDevice:
 
     def clipboard_get(self):
         try:
-            r = subprocess.run(["pbpaste"], capture_output=True, text=True, timeout=10)
+            r = subprocess.run(["pbpaste"], capture_output=True, text=True, timeout=10, creationflags=_NW)
             return r.stdout or ""
         except Exception:
             return ""
@@ -2272,7 +2292,7 @@ class MacDevice:
     def clipboard_set(self, text):
         try:
             r = subprocess.run(["pbcopy"], input=str(text), capture_output=True,
-                               text=True, timeout=10)
+                               text=True, timeout=10, creationflags=_NW)
             return r.returncode == 0
         except Exception:
             return False
@@ -2282,7 +2302,7 @@ class MacDevice:
             return False, "the `say` command is not available"
         try:
             subprocess.Popen(["say", str(text)], stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL)
+                             stderr=subprocess.DEVNULL, creationflags=_NW)
             return True, "speaking"
         except Exception as e:
             return False, f"{type(e).__name__}: {e}"
@@ -2807,8 +2827,11 @@ class MCPManager:
                 if ent is None or ent["proc"].poll() is not None:
                     cmd = [srv.get("command", "")] + list(srv.get("args") or [])
                     env = dict(os.environ); env.update(srv.get("env") or {})
+                    # CREATE_NO_WINDOW: without it every MCP server got its own
+                    # console and a Windows Terminal window popped up.
                     proc = _sp.Popen(cmd, stdin=_sp.PIPE, stdout=_sp.PIPE,
-                                     stderr=_sp.DEVNULL, text=True, bufsize=1, env=env)
+                                     stderr=_sp.DEVNULL, text=True, bufsize=1, env=env,
+                                     creationflags=_NW)
                     ent = {"proc": proc, "id": 0, "lock": threading.Lock()}
                     procs[name] = ent
                     # initialize handshake

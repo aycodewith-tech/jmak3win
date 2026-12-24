@@ -26,6 +26,10 @@ import json
 import os
 import shutil
 import subprocess
+
+# Windows: pythonw has no console, so every console child (powershell, tasklist,
+# pip, winget, shutdown ...) would pop its own black window.  CREATE_NO_WINDOW stops it.
+_NW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 import sys
 import time
 
@@ -398,7 +402,7 @@ def diagnose(context: dict | None = None) -> dict:
 # ---------------------------------------------------------------------------
 def _run(cmd: list, timeout: int = 240) -> tuple:
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, creationflags=_NW)
         return p.returncode == 0, (p.stdout or "") + (p.stderr or "")
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"

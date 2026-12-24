@@ -39,6 +39,10 @@ import json
 import os
 import re
 import subprocess
+
+# Windows: pythonw has no console, so every console child (powershell, tasklist,
+# pip, winget, shutdown ...) would pop its own black window.  CREATE_NO_WINDOW stops it.
+_NW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 import sys
 import threading
 import time
@@ -184,7 +188,7 @@ def install(timeout: int = INSTALL_TIMEOUT) -> tuple[bool, str]:
         ok = False
         try:
             p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               text=True, timeout=timeout)
+                               text=True, timeout=timeout, creationflags=_NW)
             log = (p.stdout or "")[-2000:]
             ok = p.returncode == 0 and module_available()
         except Exception as e:                      # timeout, no pip, no network …
@@ -518,7 +522,7 @@ def mac_install(timeout: int = INSTALL_TIMEOUT) -> tuple[bool, str]:
            "-m", "pip", "install", "--disable-pip-version-check", "--no-input", PACKAGE]
     try:
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           text=True, timeout=timeout, env=env)
+                           text=True, timeout=timeout, env=env, creationflags=_NW)
         log = (p.stdout or "")[-2000:]
         ok = p.returncode == 0 and mac_module_in_bottle()
     except Exception as e:
@@ -697,11 +701,11 @@ def terminal_running(terminal_path: str = "") -> bool:
         if sys.platform.startswith("win"):
             out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                 text=True, timeout=15).stdout or ""
+                                 text=True, timeout=15, creationflags=_NW).stdout or ""
             return "terminal64.exe" in out.lower() or "terminal.exe" in out.lower()
         out = subprocess.run(["ps", "-ax", "-o", "command"],
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             text=True, timeout=15).stdout or ""
+                             text=True, timeout=15, creationflags=_NW).stdout or ""
         return "terminal64.exe" in out or "/terminal.exe" in out
     except Exception:
         return False
@@ -716,7 +720,7 @@ def launch_terminal(terminal_path: str) -> tuple[bool, str]:
             bundle = mac_bundle()
             if bundle and os.path.isdir(bundle):
                 r = subprocess.run(["open", "-a", bundle], stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, text=True, timeout=60)
+                                   stderr=subprocess.PIPE, text=True, timeout=60, creationflags=_NW)
                 if r.returncode == 0:
                     return True, f"terminal launched ({os.path.basename(bundle)})"
                 return False, (r.stderr or "").strip() or "open -a failed"
@@ -725,7 +729,7 @@ def launch_terminal(terminal_path: str) -> tuple[bool, str]:
             if tc["wine"]:
                 env = dict(os.environ); env.update(mac_wine_env())
                 subprocess.Popen([tc["wine"], terminal_path], env=env,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_NW)
                 return True, "terminal launched (wine)"
             return False, "no MetaTrader 5.app bundle or wine loader found"
         kw = {}
