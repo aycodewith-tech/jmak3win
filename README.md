@@ -1,4 +1,4 @@
-# JMAK for macOS — AI Agent that drives your Mac
+# JMAK Windows Version— AI Agent that drives your Windows PC
 
 A local AI agent that controls your Mac like a human would. It reads the screen,
 clicks, types, launches apps, reads files, sends messages, runs shell commands —
