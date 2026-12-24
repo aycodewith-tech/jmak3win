@@ -1,0 +1,24 @@
+# JMAK for macOS - required packages
+requests>=2.28
+Pillow>=9.0
+
+# Optional: Vision OCR (read_screen) + the AXUIElement accessibility tree
+# (ui_dump / find_element / click_text).  Without it ui_dump reports that
+# pyobjc is missing; everything else keeps working.
+# pyobjc-framework-Vision>=9.0
+# pyobjc-framework-ApplicationServices>=9.0
+
+# NOTE: mouse/keyboard automation uses the `cliclick` CLI:  brew install cliclick
+
+# ── native window + hold-to-talk (push to talk) ──────────────────────────
+pywebview>=5.0                     # JMAK's own window (WKWebView) — no browser tab
+pyobjc-framework-Cocoa>=9.0        # NSApplication / AppKit (window + speech blocks)
+pyobjc-framework-Quartz>=9.0       # global push-to-talk key (CGEventTap) + OCR
+pyobjc-framework-AVFoundation>=9.0 # microphone capture for hold-to-talk
+pyobjc-framework-Speech>=9.0       # Apple speech recognition (on-device STT)
+pynput>=1.7                        # fallback global keyboard hook
+# optional — only the Whisper fallback for hold-to-talk
+# sounddevice>=0.4
+
+# ── building the installable macOS app (dist/JMAK.app) ──────────
+# pyinstaller>=6.0
